@@ -33,6 +33,7 @@ class PreparedMMMData:
     roi_label: str
     disclaimer: str
     excluded_interpolated_rows: int
+    interpolation_fallback_used: bool = False
 
 
 def derive_roi_guardrail(
@@ -87,23 +88,56 @@ def load_mmm_panel(
     sub["week_start"] = pd.to_datetime(sub["week_start"])
     sub = sub.sort_values("week_start").reset_index(drop=True)
 
-    # Exclude flat-lined interpolated rows from causal MMM regression fit
-    interp_mask = sub.get("is_weekly_interpolated", pd.Series(False, index=sub.index)).astype(bool)
-    excluded_count = int(interp_mask.sum())
-    fit_df = sub.loc[~interp_mask].reset_index(drop=True)
-    if fit_df.empty:
-        raise ValueError("All rows were excluded because is_weekly_interpolated=True; cannot fit causal MMM.")
+    outcome_metric = str(sub["outcome_metric_name"].iloc[0])
+    outcome_source = str(sub["outcome_source"].iloc[0])
+    is_modeled = bool(sub["is_spend_modeled"].astype(bool).any())
+    is_proxy = outcome_metric == "google_trends_index"
 
-    outcome_metric = str(fit_df["outcome_metric_name"].iloc[0])
-    outcome_source = str(fit_df["outcome_source"].iloc[0])
-    is_modeled = bool(fit_df["is_spend_modeled"].astype(bool).any())
+    if "own_spend_total_usd" in sub.columns:
+        active_mask = sub["own_spend_total_usd"].fillna(0.0).astype(float) > 0.0
+    else:
+        present_ch = [c for c in CHANNEL_COLUMNS if c in sub.columns]
+        active_mask = (
+            sub[present_ch].fillna(0.0).astype(float).sum(axis=1) > 0.0
+            if present_ch
+            else pd.Series(False, index=sub.index)
+        )
+
+    interp_mask = sub.get("is_weekly_interpolated", pd.Series(False, index=sub.index)).astype(bool)
+    active_non_interp = int((active_mask & (~interp_mask)).sum())
+
+    interpolation_fallback_used = False
+    if active_non_interp < 16 and (is_proxy or is_modeled) and len(sub) >= 12 and int(active_mask.sum()) > 0:
+        fit_df = sub.reset_index(drop=True)
+        excluded_count = 0
+        interpolation_fallback_used = True
+    else:
+        excluded_count = int(interp_mask.sum())
+        fit_df = sub.loc[~interp_mask].reset_index(drop=True)
+        if fit_df.empty:
+            raise ValueError("All rows were excluded because is_weekly_interpolated=True; cannot fit causal MMM.")
+        if "own_spend_total_usd" in fit_df.columns:
+            fit_active = int((fit_df["own_spend_total_usd"].fillna(0.0).astype(float) > 0.0).sum())
+        else:
+            present_ch = [c for c in CHANNEL_COLUMNS if c in fit_df.columns]
+            fit_active = int((fit_df[present_ch].fillna(0.0).astype(float).sum(axis=1) > 0.0).sum()) if present_ch else 0
+        if fit_active == 0:
+            raise ValueError("No active spend weeks remain after interpolation filtering; cannot fit causal MMM.")
 
     roas_blocked, roi_label, disclaimer = derive_roi_guardrail(
         outcome_metric_name=outcome_metric,
         is_spend_modeled=is_modeled,
     )
+    if interpolation_fallback_used:
+        roas_blocked = True
+        disclaimer = (
+            f"{disclaimer} Archive-interpolation fallback active (<16 non-interpolated active spend weeks); "
+            "financial ROAS claims are blocked."
+        ).strip()
 
     active_channels = [c for c in CHANNEL_COLUMNS if c in fit_df.columns and float(fit_df[c].sum()) > 0.0]
+    if not active_channels:
+        raise ValueError("No active channels with positive spend found in MMM panel.")
     control_cols = [
         c
         for c in ("promo_flag", "holiday_flag", "price_index", "macro_seasonality", "competitor_spend_usd")
@@ -115,6 +149,8 @@ def load_mmm_panel(
                 raise ValueError(f"Forbidden collider regressor: {reg}")
             if reg not in control_cols and reg in fit_df.columns:
                 control_cols.append(reg)
+    # Prune zero-variance controls before Ridge/PyMC fitting to avoid collinearity/rank failure
+    control_cols = [c for c in control_cols if int(fit_df[c].nunique(dropna=False)) > 1]
 
     return PreparedMMMData(
         df=fit_df,
@@ -124,12 +160,13 @@ def load_mmm_panel(
         control_cols=control_cols,
         outcome_metric_name=outcome_metric,
         outcome_source=outcome_source,
-        is_proxy_outcome=(outcome_metric == "google_trends_index"),
+        is_proxy_outcome=is_proxy,
         is_spend_modeled=is_modeled,
         roas_claim_blocked=roas_blocked,
         roi_label=roi_label,
         disclaimer=disclaimer,
         excluded_interpolated_rows=excluded_count,
+        interpolation_fallback_used=interpolation_fallback_used,
     )
 
 
